@@ -32,7 +32,10 @@ object Packer {
         b64.chunked(CHUNK).forEach { sb.append("$VAR+='").append(it).append("'\n") }
         sb.append(
             "iex([IO.StreamReader]::new([IO.Compression.GZipStream]::new(" +
-                "[IO.MemoryStream]::new([Convert]::FromBase64String($VAR)),'Decompress')).ReadToEnd())" +
+                // explicit enum: on Windows PowerShell 5.1 the string 'Decompress' matches both the
+                // CompressionMode and the CompressionLevel constructor ("ambiguous overloads")
+                "[IO.MemoryStream]::new([Convert]::FromBase64String($VAR))," +
+                "[IO.Compression.CompressionMode]::Decompress)).ReadToEnd())" +
                 ";Remove-Variable kbb\n"
         )
         return sb.toString()

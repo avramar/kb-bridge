@@ -18,6 +18,7 @@ object Mod {
 
 object HidKey {
     const val R = 0x15
+    const val Y = 0x1C
     const val ENTER = 0x28
     const val ESC = 0x29
     const val TAB = 0x2B
@@ -53,8 +54,12 @@ object Proto {
         return byteArrayOf(F_DELAY.toByte(), (v and 0xFF).toByte(), (v shr 8).toByte())
     }
 
-    fun config(holdMs: Int, gapMs: Int) =
-        byteArrayOf(F_CONFIG.toByte(), holdMs.coerceIn(2, 100).toByte(), gapMs.coerceIn(0, 200).toByte())
+    /** [rollover]: firmware >= 0.2.1 sends a different next key without a release in between. */
+    fun config(holdMs: Int, gapMs: Int, rollover: Boolean = false) =
+        byteArrayOf(
+            F_CONFIG.toByte(), holdMs.coerceIn(1, 100).toByte(), gapMs.coerceIn(0, 200).toByte(),
+            (if (rollover) 0x01 else 0x00).toByte(),
+        )
 
     fun abort() = byteArrayOf(F_ABORT.toByte())
     fun ping() = byteArrayOf(F_PING.toByte())

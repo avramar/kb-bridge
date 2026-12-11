@@ -40,12 +40,12 @@ class Sender(private val link: Transport) {
     private val _progress = MutableStateFlow<Progress?>(null)
     val progress: StateFlow<Progress?> = _progress
 
-    suspend fun run(units: List<KeyUnit>, holdMs: Int, gapMs: Int) {
+    suspend fun run(units: List<KeyUnit>, holdMs: Int, gapMs: Int, rollover: Boolean = false) {
         val total = units.sumOf { it.size }
         _progress.value = Progress(total, 0, 0, Progress.Phase.Starting)
         try {
             link.send(Proto.clearFlags())
-            link.send(Proto.config(holdMs, gapMs))
+            link.send(Proto.config(holdMs, gapMs, rollover))
             val first = freshStatus()
             if (first.typing) throw IOException("The ESP is still typing a previous job")
             val startTyped = first.typed

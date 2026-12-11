@@ -4,6 +4,10 @@ import app.kbbridge.keyboard.Layout
 import app.kbbridge.protocol.DeviceStatus
 import app.kbbridge.protocol.Event
 import app.kbbridge.protocol.Proto
+import app.kbbridge.scan.AfterCode
+import app.kbbridge.scan.Code39FullAscii
+import app.kbbridge.scan.ScanConfig
+import app.kbbridge.scan.ScanFormat
 import app.kbbridge.send.Packer
 import app.kbbridge.send.Sender
 import org.junit.Assert.assertEquals
@@ -58,5 +62,31 @@ class CoreTest {
         assertEquals(2048, s.free)
         assertEquals(5L, s.typed)
         assertEquals(Proto.F_STATUS, b[0].toInt() and 0xFF)
+    }
+
+    @Test fun code39FullAsciiPairs() {
+        assertEquals("Hello-1!", Code39FullAscii.decode("H+E+L+L+O-1/A"))
+        assertEquals("a@[{:", Code39FullAscii.decode("+A%V%K%P/Z"))
+        assertEquals("ABC 123", Code39FullAscii.decode("ABC 123"))     // plain Code 39 untouched
+        assertEquals("\t", Code39FullAscii.decode("\$I"))               // $I = TAB
+    }
+
+    @Test fun scanTextHasPrefixSuffixAndTerminator() {
+        val c = ScanConfig(prefix = "[", suffix = "]", after = AfterCode.Tab)
+        assertEquals("[ABC]\t", c.textFor("ABC", ScanFormat.Code128))
+        assertEquals("ab\n", ScanConfig(code39FullAscii = true).textFor("+A+B", ScanFormat.Code39))
+        assertEquals("+A+B\n", ScanConfig(code39FullAscii = true).textFor("+A+B", ScanFormat.Code128))
+        assertEquals("AB\n", ScanConfig().textFor("A\u001DB", ScanFormat.Code128))   // GS separator dropped
+    }
+
+    @Test fun configFrameCarriesRolloverFlag() {
+        assertEquals(listOf(0x04, 1, 0, 1), Proto.config(1, 0, true).map { it.toInt() and 0xFF })
+        assertEquals(listOf(0x04, 6, 6, 0), Proto.config(6, 6).map { it.toInt() and 0xFF })
+    }
+
+    @Test fun packedLineWorksOnWindowsPowerShell51() {
+        val last = Packer.pack("Write-Host hi").trimEnd().lines().last()
+        assertTrue(last, last.contains("[IO.Compression.CompressionMode]::Decompress"))
+        assertTrue(last, !last.contains("'Decompress'"))
     }
 }

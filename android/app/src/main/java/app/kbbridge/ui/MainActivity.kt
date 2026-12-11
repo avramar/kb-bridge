@@ -9,7 +9,9 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,10 +52,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -64,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +93,16 @@ class MainActivity : ComponentActivity() {
                 else lightColorScheme(primary = teal)
             ) { MainScreen(vm) }
         }
+    }
+
+    // Volume keys act as the scanner trigger while the scanner is open (Button mode)
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        val volume = keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP
+        if (volume && vm.scannerVisible && vm.scanConfig.value.trigger == app.kbbridge.scan.Trigger.Button) {
+            if (event.repeatCount == 0) vm.scanTrigger.tryEmit(Unit)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -121,7 +134,8 @@ fun MainScreen(vm: MainViewModel) {
     val mode by vm.mode.collectAsStateWithLifecycle()
     val layoutId by vm.layoutId.collectAsStateWithLifecycle()
     val openPs by vm.openPowerShell.collectAsStateWithLifecycle()
-    val gap by vm.gapMs.collectAsStateWithLifecycle()
+    val openPsAdmin by vm.openPsAdmin.collectAsStateWithLifecycle()
+    val speed by vm.speed.collectAsStateWithLifecycle()
     val sending by vm.sending.collectAsStateWithLifecycle()
     val progress by vm.sender.progress.collectAsStateWithLifecycle()
     val lastAddress by vm.lastAddress.collectAsStateWithLifecycle()
@@ -142,7 +156,7 @@ fun MainScreen(vm: MainViewModel) {
     }
 
     // recompute the plan whenever inputs change
-    val plan = remember(text, mode, layoutId, openPs, gap) { vm.plan() }
+    val plan = remember(text, mode, layoutId, openPs, openPsAdmin, speed) { vm.plan() }
 
     // ---------- sections (shared by the phone and tablet layouts) ----------
     val connectionCard: @Composable () -> Unit = {
@@ -227,20 +241,33 @@ fun MainScreen(vm: MainViewModel) {
             Checkbox(checked = openPs, onCheckedChange = vm::setOpenPs)
             Text("Open PowerShell first (Win+R → powershell)")
         }
+        if (openPs) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 32.dp).clickable { vm.setOpenPsAdmin(!openPsAdmin) },
+            ) {
+                Checkbox(checked = openPsAdmin, onCheckedChange = vm::setOpenPsAdmin)
+                Text("As administrator (answers Yes to UAC; English Windows, admin account)")
+            }
+        }
 
-        Column {
-            Text("Typing speed: ${gap} ms between keys", style = MaterialTheme.typography.bodyMedium)
-            Slider(value = gap.toFloat(), onValueChange = { vm.setGap(it.toInt()) }, valueRange = 2f..40f, steps = 37)
-            Text("Raise it if characters go missing (remote desktop, slow PCs).", style = MaterialTheme.typography.bodySmall)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Typing speed", style = MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Speed.entries.forEach { s ->
+                    FilterChip(selected = speed == s, onClick = { vm.setSpeed(s) }, label = { Text(s.label) })
+                }
+            }
+            Text(speed.hint, style = MaterialTheme.typography.bodySmall)
         }
     }
 
     // Always visible at the bottom, so Send / STOP never needs scrolling.
+    // Always visible at the bottom, so Send / STOP never needs scrolling.
+    // On short screens (phone in landscape) info and button share one row.
+    val shortScreen = LocalConfiguration.current.screenHeightDp < 480
     val sendBar: @Composable () -> Unit = {
-        Column(
-            Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        val info: @Composable () -> Unit = {
             Text("${plan.keyCount} keys  •  about ${fmtTime(plan.seconds)}", style = MaterialTheme.typography.bodyMedium)
             if (plan.missing.isNotEmpty()) {
                 Text(
@@ -249,33 +276,69 @@ fun MainScreen(vm: MainViewModel) {
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-
             progress?.let { p -> ProgressBlock(p) }
-
+            if (!sending && link == LinkState.Connected && status?.aborted == true) {
+                TextButton(onClick = vm::clearFlags) { Text("Clear stop flag on device") }
+            }
+        }
+        val button: @Composable (Modifier) -> Unit = { m ->
             if (sending) {
                 Button(
                     onClick = vm::stop,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                    modifier = Modifier.fillMaxWidth().height(64.dp),
+                    modifier = m,
                 ) { Text("STOP", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
             } else {
                 Button(
                     onClick = vm::send,
                     enabled = link == LinkState.Connected && plan.missing.isEmpty() && text.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    modifier = m,
                 ) { Text("Send to PC", fontSize = 18.sp) }
-                if (link == LinkState.Connected && status?.aborted == true) {
-                    TextButton(onClick = vm::clearFlags) {
-                        Text("Clear stop flag on device")
-                    }
-                }
+            }
+        }
+        if (shortScreen) {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) { info() }
+                button(Modifier.width(240.dp).height(52.dp))
+            }
+        } else {
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                info()
+                button(Modifier.fillMaxWidth().height(if (sending) 64.dp else 56.dp))
             }
         }
     }
 
+    var scannerOpen by rememberSaveable { mutableStateOf(false) }
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) scannerOpen = true
+        else Toast.makeText(ctx, "The scanner needs the camera.", Toast.LENGTH_LONG).show()
+    }
+    fun openScanner() {
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+            scannerOpen = true
+        else cameraLauncher.launch(Manifest.permission.CAMERA)
+    }
+    BackHandler(enabled = scannerOpen) { scannerOpen = false }
+
     Scaffold(
-        topBar = { TopAppBar(title = { Text("KB Bridge") }) }
+        topBar = {
+            TopAppBar(
+                expandedHeight = if (shortScreen) 44.dp else TopAppBarDefaults.TopAppBarExpandedHeight,
+                title = { Text(if (scannerOpen) "Barcode scanner" else "KB Bridge") },
+                navigationIcon = { if (scannerOpen) TextButton(onClick = { scannerOpen = false }) { Text("← Back") } },
+                actions = { if (!scannerOpen) TextButton(onClick = ::openScanner) { Text("Barcode scanner") } },
+            )
+        }
     ) { pad ->
+        if (scannerOpen) {
+            ScannerScreen(vm, connectionCard, Modifier.padding(pad))
+            return@Scaffold
+        }
         Column(
             Modifier
                 .padding(pad)
@@ -284,14 +347,16 @@ fun MainScreen(vm: MainViewModel) {
                 .padding(horizontal = 16.dp),
         ) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                if (maxWidth >= 840.dp) {
-                    // Tablet / landscape: text on the left, options on the right, no page scroll.
+                val landscape = maxWidth > maxHeight && maxWidth >= 600.dp
+                if (landscape) {
+                    // Landscape (tablet or phone): text on the left, options on the right.
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        // on a short screen (phone in landscape) the text gets the whole left side
                         Column(
                             Modifier.weight(1.4f).fillMaxHeight(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (shortScreen) 8.dp else 12.dp),
                         ) {
-                            connectionCard()
+                            if (!shortScreen) connectionCard()
                             textBox(Modifier.weight(1f))
                             pasteClear()
                         }
@@ -299,11 +364,21 @@ fun MainScreen(vm: MainViewModel) {
                             Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
+                            if (shortScreen) connectionCard()
                             options()
                         }
                     }
+                } else if (maxHeight >= 760.dp) {
+                    // Tall portrait (tablet): everything fits; the text box takes the spare height.
+                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        connectionCard()
+                        textBox(Modifier.weight(1f).heightIn(min = 160.dp))
+                        pasteClear()
+                        options()
+                        Spacer(Modifier.height(4.dp))
+                    }
                 } else {
-                    // Phone: one column; only this part scrolls, Send stays pinned below.
+                    // Phone portrait: one column; only this part scrolls, Send stays pinned below.
                     Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -353,7 +428,7 @@ fun MainScreen(vm: MainViewModel) {
 }
 
 @Composable
-private fun LayoutPicker(vm: MainViewModel, layoutId: String) {
+internal fun LayoutPicker(vm: MainViewModel, layoutId: String) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { open = true }) {

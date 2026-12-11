@@ -69,6 +69,10 @@ class BleTransport(
     private var connected = CompletableDeferred<Boolean>()
     private var connectJob: Job? = null
 
+    /** Device the user asked to be connected to; null after a user Disconnect. Drives auto-reconnect. */
+    @Volatile private var wanted: String? = null
+    private var reconnectJob: Job? = null
+
     val bluetoothOn: Boolean get() = adapter?.isEnabled == true
 
     // ---------------- scanning ----------------
@@ -140,16 +144,47 @@ class BleTransport(
     fun connect(address: String) {
         stopScan()
         disconnect()
+        wanted = address
+        startConnect(address)
+    }
+
+    private fun startConnect(address: String) {
         val device = adapter?.getRemoteDevice(address) ?: return
-        _error.value = null
         _state.value = LinkState.Connecting
         connectJob = scope.launch {
             try {
                 doConnect(device)
+                _error.value = null
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.w(TAG, "connect failed", e)
+                val wasPairing = _state.value == LinkState.Pairing
                 _error.value = e.message ?: e.toString()
-                disconnect()
+                teardown()
+                // a failed or cancelled pairing must not pop the passkey dialog again and again
+                if (wasPairing) wanted = null else scheduleReconnect()
+            }
+        }
+    }
+
+    /**
+     * The link dropped without the user asking (radio noise, ESP restart, Wi-Fi coexistence on
+     * the ESP): keep trying in the background until it is back or the user taps Disconnect.
+     */
+    private fun scheduleReconnect() {
+        val address = wanted ?: return
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = scope.launch {
+            var wait = 1_000L
+            while (wanted == address && _state.value != LinkState.Connected) {
+                _state.value = LinkState.Connecting
+                delay(wait)
+                if (wanted != address) break
+                if (adapter?.isEnabled != true) { wait = 3_000; continue }
+                Log.i(TAG, "reconnecting to $address")
+                startConnect(address)
+                connectJob?.join()
+                wait = (wait * 2).coerceAtMost(10_000)
             }
         }
     }
@@ -223,7 +258,15 @@ class BleTransport(
         }
     }
 
+    /** User-requested disconnect: also stops auto-reconnect. */
     override fun disconnect() {
+        wanted = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        teardown()
+    }
+
+    private fun teardown() {
         connectJob?.cancel()
         connectJob = null
         gatt?.let {
@@ -279,9 +322,9 @@ class BleTransport(
                 connected.complete(true)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connected.complete(false)
-                if (_state.value != LinkState.Disconnected) {
-                    _error.value = "Connection lost"
-                    scope.launch { disconnect() }
+                if (_state.value == LinkState.Connected) {
+                    _error.value = "Connection lost, reconnecting…"
+                    scope.launch { teardown(); scheduleReconnect() }
                 }
             }
         }

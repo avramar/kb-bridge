@@ -33,7 +33,7 @@ class CoreTest {
     @Test fun packedScriptRoundTrips() {
         val script = "Get-Process | Where-Object { \$_.CPU -gt 10 }\n\"é à ü\" | Out-Host\n"
         val packed = Packer.pack(script)
-        val b64 = Regex("'([A-Za-z0-9+/=]+)'").findAll(packed).joinToString("") { it.groupValues[1] }
+        val b64 = Regex("\\+='([A-Za-z0-9+/=]+)'").findAll(packed).joinToString("") { it.groupValues[1] }
         val back = GZIPInputStream(Base64.getDecoder().decode(b64).inputStream()).readBytes().toString(Charsets.UTF_8)
         assertEquals(script, back)
         for (l in layouts) assertTrue(l.id, l.encode(packed).missing.isEmpty())
@@ -44,7 +44,10 @@ class CoreTest {
         val units = it.encode("~".repeat(50) + "abc").units   // ~ is a 4-key Alt code on Italian
         val frames = Sender.frames(units, 20)                // tiny MTU: 9 keys per frame
         assertTrue(frames.all { it.first.size <= 20 })
-        assertTrue(frames.all { f -> f.second % 4 == 0 || f === frames.last() })
+        // every frame must end on a unit boundary (an Alt code is never split)
+        val boundaries = units.runningFold(0) { acc, u -> acc + u.size }.toSet()
+        val ends = frames.runningFold(0) { acc, f -> acc + f.second }
+        assertTrue(ends.all { it in boundaries })
         assertEquals(units.sumOf { it.size }, frames.sumOf { it.second })
     }
 

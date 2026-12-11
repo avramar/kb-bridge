@@ -1,5 +1,5 @@
 /*
-  KB Bridge firmware v0.1 for ESP32-S3
+  KB Bridge firmware v0.2 for ESP32-S3
   ------------------------------------
   Phone --BLE--> ESP32-S3 --native USB (HID keyboard)--> target PC
 
@@ -13,6 +13,9 @@
   Wiring: flash and watch logs through the CH343 ("COM") port.
           Plug the native USB ("USB") port into the target PC.
 
+  Wi-Fi: the ESP always starts the setup network KB-Bridge-XXXX (password in config.h);
+         open http://192.168.4.1 to make it join your Wi-Fi network.
+
   Protocol: see PROTOCOL.md in the repository root.
 */
 #include <Arduino.h>
@@ -20,6 +23,8 @@
 #include "USB.h"
 #include "USBHIDKeyboard.h"
 #include "config.h"
+#include "WifiPortal.h"
+#include "Settings.h"
 
 #if ARDUINO_USB_MODE
 #error "Set Tools > USB Mode to 'USB-OTG (TinyUSB)'"
@@ -158,8 +163,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     NimBLEDevice::startAdvertising();
   }
   uint32_t onPassKeyDisplay() override {
-    Serial.printf("[ble] pairing passkey: %06u\n", (unsigned)KB_PASSKEY);
-    return KB_PASSKEY;
+    Serial.printf("[ble] pairing passkey: %06u\n", (unsigned)kbSettings.passkey);
+    return kbSettings.passkey;
   }
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
     bleEncrypted = ci.isEncrypted() && ci.isAuthenticated();
@@ -194,10 +199,10 @@ static void sendStatus() {
 }
 
 static void setupBle() {
-  NimBLEDevice::init(KB_DEVICE_NAME);
+  NimBLEDevice::init(kbSettings.name.c_str());
   NimBLEDevice::setPower(9);
   NimBLEDevice::setSecurityAuth(true, true, true);          // bond, MITM, secure connections
-  NimBLEDevice::setSecurityPasskey(KB_PASSKEY);
+  NimBLEDevice::setSecurityPasskey(kbSettings.passkey);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);    // phone asks for the passkey
 
   NimBLEServer* srv = NimBLEDevice::createServer();
@@ -214,11 +219,11 @@ static void setupBle() {
   NimBLEAdvertisementData advData, scanData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   advData.addServiceUUID(NimBLEUUID(SVC_UUID));
-  scanData.setName(KB_DEVICE_NAME);
+  scanData.setName(kbSettings.name.c_str());
   adv->setAdvertisementData(advData);
   adv->setScanResponseData(scanData);
   adv->start();
-  Serial.println("[ble] advertising as " KB_DEVICE_NAME);
+  Serial.printf("[ble] advertising as %s\n", kbSettings.name.c_str());
 }
 
 // ---------------- LED ----------------
@@ -227,15 +232,37 @@ static void led(uint8_t r, uint8_t g, uint8_t b) {
   uint32_t v = (r << 16) | (g << 8) | b;
   if (v == last) return;
   last = v;
-  rgbLedWrite(KB_RGB_PIN, r, g, b);
+  // pattern levels are written for the default 25 %; scale to the configured brightness
+  auto sc = [](uint8_t c) { return (uint8_t)min(255, (int)c * kbSettings.ledPct / 25); };
+  rgbLedWrite(KB_RGB_PIN, sc(r), sc(g), sc(b));
 }
 
+// LED:
+//   red (steady)             stopped / overflow: clear it from the app
+//   fast purple flash        typing
+//   blue flash               only a controller is connected (phone/laptop over BLE or on the setup Wi-Fi)
+//   green flash              only the target PC is connected (USB)
+//   blue, blue, green, green controller and PC both connected
+//   faint white pulse        nothing connected
 static void updateLed(uint32_t now) {
-  if (aborted || overflow)              led(40, 0, 0);                      // red
-  else if (!usbOn)                      led((now / 500) % 2 ? 20 : 0, 0, 20); // purple blink: no PC
-  else if (flags() & FL_TYPING)         led(40, 15, 0);                     // orange
-  else if (bleConnected)                led(0, 30, 0);                      // green
-  else                                  led(0, 0, (now / 700) % 2 ? 25 : 0); // blue blink: waiting
+  const bool controller = bleConnected || wifiPortalClientCount() > 0;
+  const bool pc = usbOn;
+  const bool on = (now % 500) < 300;                 // 300 ms on, 200 ms off per flash
+
+  if (aborted || overflow)          led(40, 0, 0);
+  else if (pc && (flags() & FL_TYPING)) led((now % 120) < 60 ? 35 : 0, 0, (now % 120) < 60 ? 35 : 0);
+  else if (controller && pc) {
+    const bool blue = ((now / 500) % 4) < 2;         // B B G G
+    if (!on)       led(0, 0, 0);
+    else if (blue) led(0, 0, 40);
+    else           led(0, 35, 0);
+  }
+  else if (controller)              led(0, 0, on ? 40 : 0);
+  else if (pc)                      led(0, on ? 35 : 0, 0);
+  else {
+    const uint8_t w = (now % 2000) < 120 ? 8 : 0;    // heartbeat
+    led(w, w, w);
+  }
 }
 
 // ---------------- typing engine ----------------
@@ -303,12 +330,20 @@ static void checkBootButton() {
   }
 }
 
+static KbDeviceStatus deviceStatus() {
+  uint8_t f = flags();
+  return { bleConnected, (f & FL_USB) != 0, (f & FL_TYPING) != 0 };
+}
+
 // ---------------- setup / loop ----------------
 void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\nKB Bridge " KB_FW_VERSION);
   pinMode(KB_BOOT_PIN, INPUT_PULLUP);
+  settingsLoad();
+  holdMs = kbSettings.holdMs;
+  gapMs = kbSettings.gapMs;
 
   q = xQueueCreate(KB_QUEUE_LEN, sizeof(Ev));
 
@@ -319,6 +354,7 @@ void setup() {
   USB.begin();
 
   setupBle();
+  wifiPortalBegin(deviceStatus);
 }
 
 void loop() {
@@ -326,6 +362,12 @@ void loop() {
   static uint8_t lastFlags = 0xFF;
   static uint32_t lastStatus = 0;
 
+  if (kbTypingDefaultsChanged) {
+    kbTypingDefaultsChanged = false;
+    holdMs = kbSettings.holdMs;
+    gapMs = kbSettings.gapMs;
+    Serial.printf("[cfg] defaults hold=%u gap=%u\n", holdMs, gapMs);
+  }
   checkBootButton();
   if (abortReq) doAbort();
   typingStep(now);
@@ -339,5 +381,6 @@ void loop() {
     sendStatus();
   }
   updateLed(now);
+  wifiPortalLoop();
   delay(1);
 }

@@ -27,8 +27,22 @@ pick the CH343 port, flash `KbBridge-esp32s3-merged.bin` at address `0x0`.
 - Board: ESP32S3 Dev Module
 - USB Mode: **USB-OTG (TinyUSB)**
 - USB CDC On Boot: **Disabled** (log goes to the CH343 port at 115200)
+- Partition Scheme: **Minimal SPIFFS (1.9MB APP with OTA)** (Wi-Fi + BLE do not fit the default 1.2MB)
 
 Change the pairing passkey in `firmware/KbBridge/config.h` (default `123456`).
+
+## Wi-Fi setup
+
+At power-up the ESP always starts its own Wi-Fi network **`KB-Bridge-XXXX`**
+(last 4 hex digits of its MAC). Default password `12345678`: change it under **Device** on the setup page.
+Join it and open **http://192.168.4.1** (most phones open it by themselves) to:
+
+- see the status (phone, PC, Wi-Fi);
+- pick a nearby network, enter its password, **Save and connect**;
+- **Forget** the saved network.
+
+The network is stored in flash and rejoined on every boot (retried every minute if it is
+down). Once joined, the same page is also at `http://kb-bridge.local` on that network.
 
 ## Use it
 

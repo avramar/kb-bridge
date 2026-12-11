@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default
+  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default,PartitionScheme=min_spiffs
 
 jobs:
   build:

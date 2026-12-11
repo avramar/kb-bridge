@@ -1,0 +1,44 @@
+name: ESP32-S3 firmware
+
+on:
+  push:
+    paths: ['firmware/**', '.github/workflows/firmware.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FQBN: esp32:esp32:esp32s3:USBMode=default,CDCOnBoot=default
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and NimBLE
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "NimBLE-Arduino"
+          arduino-cli core list
+          arduino-cli lib list
+      - name: Compile
+        run: arduino-cli compile --fqbn "$FQBN" --export-binaries --warnings default firmware/KbBridge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kb-bridge-firmware
+          path: firmware/KbBridge/build/**/*.bin
+      - name: Publish as the "firmware-latest" release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp firmware/KbBridge/build/*/KbBridge.ino.merged.bin KbBridge-esp32s3-merged.bin
+          gh release delete firmware-latest --yes --cleanup-tag || true
+          gh release create firmware-latest KbBridge-esp32s3-merged.bin --prerelease \
+            --title "KB Bridge firmware (latest build)" \
+            --notes "Built from ${GITHUB_SHA::7}. Flash KbBridge-esp32s3-merged.bin at address 0x0 through the CH343 (COM) port, e.g. with https://espressif.github.io/esptool-js/"

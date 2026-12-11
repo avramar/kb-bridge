@@ -2,7 +2,7 @@
 
 // ---- Identity ----
 #define KB_DEVICE_NAME   "KB-Bridge"   // [web]
-#define KB_FW_VERSION    "0.2.0"
+#define KB_FW_VERSION    "0.2.1"
 
 // ---- BLE pairing passkey (6 digits). Change it before using on site. ----
 #define KB_PASSKEY       123456        // [web]

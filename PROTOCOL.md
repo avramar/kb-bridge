@@ -20,7 +20,7 @@ Pairing uses a 6-digit passkey shown in the ESP's serial log and set in `config.
 |---|---|---|---|
 | `0x01` | KEYS | n × `[mod u8][key u8]` | Each pair = press (mod+key), then release |
 | `0x03` | DELAY | `[ms u16]` | Pause the typing queue |
-| `0x04` | CONFIG | `[holdMs u8][gapMs u8]` | Key hold time and gap between keys |
+| `0x04` | CONFIG | `[holdMs u8][gapMs u8]([flags u8])` | Key hold time (1–100) and gap between keys (0–200). Optional flags, bit 0 = rollover (fw ≥ 0.2.1): a different next key replaces the held one without a release report |
 | `0x05` | ABORT | – | Clear queue, release all keys, raise `aborted` flag |
 | `0x06` | PING | – | ESP answers with STATUS |
 | `0x07` | CLEAR_FLAGS | – | Reset `aborted` / `overflow` flags |

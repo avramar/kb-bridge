@@ -225,8 +225,8 @@ static void sendPage(const String& notice) {
        "<label for=appass>Setup network password <span class=mute>(8 to 63 characters)</span></label>"
        "<input id=appass name=appass type=password minlength=8 maxlength=63 autocomplete=off "
        "placeholder=\"leave empty to keep the current one\">"
-       "<label for=hold>Key hold time, ms <span class=mute>(2 to 100)</span></label>"
-       "<input id=hold name=hold type=number min=2 max=100 required value=" + String(s.holdMs) + ">"
+       "<label for=hold>Key hold time, ms <span class=mute>(1 to 100)</span></label>"
+       "<input id=hold name=hold type=number min=1 max=100 required value=" + String(s.holdMs) + ">"
        "<label for=gap>Pause between keys, ms <span class=mute>(0 to 200; the app's speed slider overrides it)</span></label>"
        "<input id=gap name=gap type=number min=0 max=200 required value=" + String(s.gapMs) + ">"
        "<label for=led>LED brightness: <b id=ledv>" + String(s.ledPct) + "</b> %</label>"
@@ -340,7 +340,7 @@ static void handleSettings() {
     if (!digits) err = "Bluetooth passkey: exactly 6 digits.";
   }
   if (err.isEmpty() && appass.length()) err = settingsCheckApPass(appass);
-  if (err.isEmpty() && (hold < 2 || hold > 100)) err = "Key hold time: 2 to 100 ms.";
+  if (err.isEmpty() && (hold < 1 || hold > 100)) err = "Key hold time: 1 to 100 ms.";
   if (err.isEmpty() && (gap < 0 || gap > 200)) err = "Pause between keys: 0 to 200 ms.";
   if (err.isEmpty() && (ledPct < 0 || ledPct > 100)) err = "LED brightness: 0 to 100 %.";
   if (err.length()) { sendPage("<span class=bad>" + htmlEscape(err) + " Nothing was saved.</span>"); return; }

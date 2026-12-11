@@ -62,10 +62,10 @@ static volatile uint8_t holdMs = KB_HOLD_MS;
 static volatile uint8_t gapMs = KB_GAP_MS;
 static volatile uint32_t typed = 0;
 
-enum TypeState { T_IDLE, T_PRESSED, T_GAP, T_DELAY };
-static TypeState tstate = T_IDLE;
-static uint32_t tUntil = 0;
-static uint8_t curMod = 0;
+static volatile bool busy = false;       // typing task is working on an event
+static volatile bool rollover = false;   // fast mode: next key replaces the previous one directly
+static uint8_t curMod = 0;               // what the host currently sees as held (typing task only)
+static uint8_t curKey = 0;
 
 static NimBLECharacteristic* txChar = nullptr;
 
@@ -77,7 +77,7 @@ static void sendKeys(uint8_t mod, uint8_t key) {
   Keyboard.sendReport(&r);
 }
 
-static void releaseAll() { sendKeys(0, 0); curMod = 0; }
+static void releaseAll() { sendKeys(0, 0); curMod = 0; curKey = 0; }
 
 static void usbEvent(void*, esp_event_base_t base, int32_t id, void*) {
   if (base != ARDUINO_USB_EVENTS) return;
@@ -121,9 +121,10 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
       }
       case F_CONFIG:
         if (n >= 3) {
-          holdMs = constrain(d[1], 2, 100);
+          holdMs = constrain(d[1], 1, 100);
           gapMs = constrain(d[2], 0, 200);
-          Serial.printf("[cfg] hold=%u gap=%u\n", holdMs, gapMs);
+          rollover = n >= 4 && (d[3] & 0x01);       // optional flags byte (older apps omit it)
+          Serial.printf("[cfg] hold=%u gap=%u rollover=%d\n", holdMs, gapMs, rollover);
         }
         pingReq = true;
         break;
@@ -153,6 +154,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     bleConnected = true;
     bleEncrypted = false;
     Serial.printf("[ble] connected %s\n", ci.getAddress().toString().c_str());
+    // 15-30 ms interval, 6 s supervision timeout: Wi-Fi shares the radio, so tolerate
+    // short gaps (scans, reconnects) instead of dropping the link
+    s->updateConnParams(ci.getConnHandle(), 12, 24, 0, 600);
   }
   void onDisconnect(NimBLEServer* s, NimBLEConnInfo& ci, int reason) override {
     if (s->getConnectedCount() == 0) {
@@ -176,7 +180,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 static uint8_t flags() {
   uint8_t f = 0;
   if (usbOn) f |= FL_USB;
-  if (tstate != T_IDLE || uxQueueMessagesWaiting(q) > 0) f |= FL_TYPING;
+  if (busy || uxQueueMessagesWaiting(q) > 0) f |= FL_TYPING;
   if (aborted) f |= FL_ABORTED;
   if (overflow) f |= FL_OVERFLOW;
   if (bleEncrypted) f |= FL_ENCRYPTED;
@@ -266,53 +270,93 @@ static void updateLed(uint32_t now) {
 }
 
 // ---------------- typing engine ----------------
+// Runs in its own task so the web server, LED and BLE never slow typing down.
+// Every HID report blocks until the host has polled it (1 ms interval), so reports
+// can never be lost on the USB side; holdMs/gapMs only add time on top of that.
+
+// Wait ms milliseconds; returns false if an abort came in meanwhile.
+static bool waitMs(uint32_t ms) {
+  int64_t until = esp_timer_get_time() + (int64_t)ms * 1000;
+  for (;;) {
+    if (abortReq) return false;
+    int64_t left = until - esp_timer_get_time();
+    if (left <= 0) return true;
+    if (left >= 2000) vTaskDelay(1);
+    else delayMicroseconds((uint32_t)left);
+  }
+}
+
 static void doAbort() {
   xQueueReset(q);
   releaseAll();
-  tstate = T_IDLE;
+  busy = false;
   abortReq = false;
   Serial.println("[q] aborted, queue cleared");
   pingReq = true;
 }
 
-static void typingStep(uint32_t now) {
-  switch (tstate) {
-    case T_IDLE: {
-      if (!usbOn) return;                         // keep the queue until the PC is there
-      Ev e;
-      if (xQueueReceive(q, &e, 0) != pdTRUE) return;
-      if (e.type == EV_KEY) {
-        sendKeys(e.mod, e.key);
-        curMod = e.mod;
-        tstate = T_PRESSED;
-        tUntil = now + holdMs;
-      } else {
-        releaseAll();
-        tstate = T_DELAY;
-        tUntil = now + e.ms;
-      }
-      break;
+// Classic mode: press, hold, release, gap. The modifier stays down when the next key
+// uses the same one (Alt + numpad codes).
+static void typeClassic(const Ev& e) {
+  sendKeys(e.mod, e.key);
+  curMod = e.mod;
+  curKey = e.key;
+  if (!waitMs(holdMs)) return;
+  Ev next;
+  if (curMod && xQueuePeek(q, &next, 0) == pdTRUE && next.type == EV_KEY && next.mod == curMod) {
+    sendKeys(curMod, 0);
+    curKey = 0;
+  } else {
+    releaseAll();
+  }
+  waitMs(gapMs);
+}
+
+// Rollover mode: a different key replaces the held one in a single report (the host sees
+// "old up, new down"), so most characters cost one report instead of two.
+// A release is still sent for a repeated key and before a modifier change, and all keys are
+// released as soon as nothing follows (so nothing is ever held long enough to auto-repeat).
+static void typeRollover(const Ev& e) {
+  if (curKey && (e.key == curKey || e.mod != curMod)) {
+    sendKeys(e.mod == curMod ? curMod : 0, 0);    // release the key (and old modifier if it changes)
+    curKey = 0;
+    if (e.mod != curMod) curMod = 0;
+    if (!waitMs(gapMs)) return;
+  }
+  if (e.mod != curMod) {                          // new modifier on its own first
+    sendKeys(e.mod, 0);
+    curMod = e.mod;
+  }
+  sendKeys(e.mod, e.key);
+  curKey = e.key;
+  if (!waitMs(holdMs)) return;
+  Ev next;
+  if (xQueuePeek(q, &next, 0) != pdTRUE || next.type != EV_KEY) releaseAll();
+  else if (gapMs) waitMs(gapMs);
+}
+
+static void typingTask(void*) {
+  for (;;) {
+    if (abortReq) { doAbort(); continue; }
+    if (!usbOn) {                                 // keep the queue until the PC is there
+      if (curKey || curMod) { curKey = curMod = 0; }
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
     }
-    case T_PRESSED: {
-      if ((int32_t)(now - tUntil) < 0) return;
-      // keep the modifier down if the next key uses the same one (Alt+numpad codes)
-      Ev next;
-      if (curMod && xQueuePeek(q, &next, 0) == pdTRUE && next.type == EV_KEY && next.mod == curMod) {
-        sendKeys(curMod, 0);
-      } else {
-        releaseAll();
-      }
-      typed = typed + 1;
-      tstate = T_GAP;
-      tUntil = now + gapMs;
-      break;
+    Ev e;
+    if (xQueueReceive(q, &e, pdMS_TO_TICKS(5)) != pdTRUE) {
+      if (curKey || curMod) releaseAll();
+      busy = false;
+      continue;
     }
-    case T_GAP:
-      if ((int32_t)(now - tUntil) >= 0) tstate = T_IDLE;
-      break;
-    case T_DELAY:
-      if ((int32_t)(now - tUntil) >= 0) { typed = typed + 1; tstate = T_IDLE; }
-      break;
+    busy = true;
+    if (e.type == EV_KEY) {
+      if (rollover) typeRollover(e); else typeClassic(e);
+    } else {
+      releaseAll();
+      waitMs(e.ms);
+    }
+    if (!abortReq) typed = typed + 1;
   }
 }
 
@@ -355,6 +399,8 @@ void setup() {
 
   setupBle();
   wifiPortalBegin(deviceStatus);
+  // core 1 (with loop), above loop's priority: typing timing is not disturbed by the web page
+  xTaskCreatePinnedToCore(typingTask, "typing", 4096, nullptr, 3, nullptr, 1);
 }
 
 void loop() {
@@ -369,8 +415,6 @@ void loop() {
     Serial.printf("[cfg] defaults hold=%u gap=%u\n", holdMs, gapMs);
   }
   checkBootButton();
-  if (abortReq) doAbort();
-  typingStep(now);
 
   uint8_t f = flags();
   bool periodic = (f & FL_TYPING) && now - lastStatus > 150;

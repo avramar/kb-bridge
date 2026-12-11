@@ -20,7 +20,7 @@ void settingsLoad() {
   if (settingsCheckName(kbSettings.name).length())     kbSettings.name = KB_DEVICE_NAME;
   if (settingsCheckApPass(kbSettings.apPass).length()) kbSettings.apPass = KB_AP_PASSWORD;
   if (kbSettings.passkey > 999999)                     kbSettings.passkey = KB_PASSKEY;
-  kbSettings.holdMs = constrain(kbSettings.holdMs, 2, 100);
+  kbSettings.holdMs = constrain(kbSettings.holdMs, 1, 100);
   kbSettings.gapMs  = constrain(kbSettings.gapMs, 0, 200);
   kbSettings.ledPct = min<uint8_t>(kbSettings.ledPct, 100);
 }

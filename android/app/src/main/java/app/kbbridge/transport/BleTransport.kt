@@ -109,6 +109,33 @@ class BleTransport(
         }
     }
 
+    // ---------------- pairing ----------------
+    /**
+     * Removes Android's pairing with the KB Bridge. Needed when the ESP lost its keys (full flash
+     * erase): Android then fails with "key missing" and drops every connection.
+     * Matches the last used address, the KB Bridge service UUID or a "KB-Bridge" name.
+     * @return number of pairings removed, or -1 if Android refused (user must use Settings).
+     */
+    fun forgetPairing(lastAddress: String?): Int {
+        disconnect()
+        val bonded = adapter?.bondedDevices ?: return 0
+        val targets = bonded.filter { d ->
+            d.address.equals(lastAddress, ignoreCase = true) ||
+                d.uuids?.any { it.uuid == Proto.SERVICE } == true ||
+                d.name?.contains("KB-Bridge", ignoreCase = true) == true
+        }
+        var removed = 0
+        for (d in targets) {
+            // BluetoothDevice.removeBond() is a hidden API; Android may refuse it for normal apps.
+            val ok = runCatching { d.javaClass.getMethod("removeBond").invoke(d) as Boolean }
+                .onFailure { Log.w(TAG, "removeBond failed for ${d.address}", it) }
+                .getOrDefault(false)
+            if (!ok) return -1
+            removed++
+        }
+        return removed
+    }
+
     // ---------------- connecting ----------------
     fun connect(address: String) {
         stopScan()

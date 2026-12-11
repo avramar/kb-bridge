@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -16,9 +18,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -123,6 +127,7 @@ fun MainScreen(vm: MainViewModel) {
     val lastAddress by vm.lastAddress.collectAsStateWithLifecycle()
 
     var showPicker by remember { mutableStateOf(false) }
+    var showForget by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -139,104 +144,103 @@ fun MainScreen(vm: MainViewModel) {
     // recompute the plan whenever inputs change
     val plan = remember(text, mode, layoutId, openPs, gap) { vm.plan() }
 
-    Scaffold(
-        topBar = { TopAppBar(title = { Text("KB Bridge") }) }
-    ) { pad ->
-        Column(
-            Modifier
-                .padding(pad)
-                .imePadding()
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // ---------- connection ----------
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val (label, color) = when (link) {
-                            LinkState.Disconnected -> "Not connected" to Color.Gray
-                            LinkState.Connecting -> "Connecting…" to Color(0xFFE0A000)
-                            LinkState.Pairing -> "Pairing: enter the passkey" to Color(0xFFE0A000)
-                            LinkState.Connected -> "Bluetooth: ${name ?: "KB-Bridge"}" to Color(0xFF2E9E44)
+    // ---------- sections (shared by the phone and tablet layouts) ----------
+    val connectionCard: @Composable () -> Unit = {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val (label, color) = when (link) {
+                        LinkState.Disconnected -> "Not connected" to Color.Gray
+                        LinkState.Connecting -> "Connecting…" to Color(0xFFE0A000)
+                        LinkState.Pairing -> "Pairing: enter the passkey" to Color(0xFFE0A000)
+                        LinkState.Connected -> "Bluetooth: ${name ?: "KB-Bridge"}" to Color(0xFF2E9E44)
+                    }
+                    Text("●", color = color, fontSize = 18.sp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    if (link == LinkState.Connecting || link == LinkState.Pairing)
+                        CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                }
+                status?.let { s ->
+                    Text(
+                        buildString {
+                            append(if (s.usbConnected) "PC: keyboard connected" else "PC: not connected (plug the USB port into the PC)")
+                            append("   •   buffer ${s.capacity - s.free}/${s.capacity}")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (link == LinkState.Disconnected) {
+                        Button(onClick = { withBle { vm.ble.startScan(); showPicker = true } }) { Text("Find device") }
+                        lastAddress?.let { addr ->
+                            OutlinedButton(onClick = { withBle { vm.connect(addr) } }) { Text("Reconnect") }
                         }
-                        Text("●", color = color, fontSize = 18.sp)
-                        Spacer(Modifier.width(8.dp))
-                        Text(label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        if (link == LinkState.Connecting || link == LinkState.Pairing)
-                            CircularProgressIndicator(Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        OutlinedButton(onClick = { vm.stop(); vm.ble.disconnect() }) { Text("Disconnect") }
                     }
-                    status?.let { s ->
-                        Text(
-                            buildString {
-                                append(if (s.usbConnected) "PC: keyboard connected" else "PC: not connected (plug the USB port into the PC)")
-                                append("   •   buffer ${s.capacity - s.free}/${s.capacity}")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (link == LinkState.Disconnected) {
-                            Button(onClick = { withBle { vm.ble.startScan(); showPicker = true } }) { Text("Find device") }
-                            lastAddress?.let { addr ->
-                                OutlinedButton(onClick = { withBle { vm.connect(addr) } }) { Text("Reconnect") }
-                            }
-                        } else {
-                            OutlinedButton(onClick = { vm.stop(); vm.ble.disconnect() }) { Text("Disconnect") }
-                        }
-                    }
+                    TextButton(onClick = { showForget = true }) { Text("Forget pairing") }
                 }
             }
+        }
+    }
 
-            // ---------- text ----------
-            OutlinedTextField(
-                value = text,
-                onValueChange = vm::setText,
-                label = { Text(if (mode == app.kbbridge.ui.SendMode.Packed) "PowerShell script" else "Text to type") },
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 360.dp),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = {
-                    val cm = ctx.getSystemService(ClipboardManager::class.java)
-                    cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.let(vm::setText)
-                }) { Text("Paste") }
-                OutlinedButton(onClick = { vm.setText("") }) { Text("Clear") }
-            }
+    val textBox: @Composable (Modifier) -> Unit = { mod ->
+        OutlinedTextField(
+            value = text,
+            onValueChange = vm::setText,
+            label = { Text(if (mode == SendMode.Packed) "PowerShell script" else "Text to type") },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
+            modifier = mod.fillMaxWidth(),
+        )
+    }
 
-            // ---------- options ----------
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilterChip(selected = mode == SendMode.Packed, onClick = { vm.setMode(SendMode.Packed) },
-                    label = { Text("Packed PowerShell") })
-                FilterChip(selected = mode == SendMode.Raw, onClick = { vm.setMode(SendMode.Raw) },
-                    label = { Text("Raw text") })
-            }
-            Text(
-                if (mode == SendMode.Packed)
-                    "Compresses the script and runs it with one command. Best for scripts; the PC must be at a PowerShell prompt."
-                else "Types exactly what is in the box, key by key. Lines in PowerShell run one at a time.",
-                style = MaterialTheme.typography.bodySmall,
-            )
+    val pasteClear: @Composable () -> Unit = {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                val cm = ctx.getSystemService(ClipboardManager::class.java)
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.let(vm::setText)
+            }) { Text("Paste") }
+            OutlinedButton(onClick = { vm.setText("") }) { Text("Clear") }
+        }
+    }
 
-            LayoutPicker(vm, layoutId)
+    val options: @Composable () -> Unit = {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(selected = mode == SendMode.Packed, onClick = { vm.setMode(SendMode.Packed) },
+                label = { Text("Packed PowerShell") })
+            FilterChip(selected = mode == SendMode.Raw, onClick = { vm.setMode(SendMode.Raw) },
+                label = { Text("Raw text") })
+        }
+        Text(
+            if (mode == SendMode.Packed)
+                "Compresses the script and runs it with one command. Best for scripts; the PC must be at a PowerShell prompt."
+            else "Types exactly what is in the box, key by key. Lines in PowerShell run one at a time.",
+            style = MaterialTheme.typography.bodySmall,
+        )
 
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { vm.setOpenPs(!openPs) }) {
-                Checkbox(checked = openPs, onCheckedChange = vm::setOpenPs)
-                Text("Open PowerShell first (Win+R → powershell)")
-            }
+        LayoutPicker(vm, layoutId)
 
-            Column {
-                Text("Typing speed: ${gap} ms between keys", style = MaterialTheme.typography.bodyMedium)
-                Slider(value = gap.toFloat(), onValueChange = { vm.setGap(it.toInt()) }, valueRange = 2f..40f, steps = 37)
-                Text("Raise it if characters go missing (remote desktop, slow PCs).", style = MaterialTheme.typography.bodySmall)
-            }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { vm.setOpenPs(!openPs) }) {
+            Checkbox(checked = openPs, onCheckedChange = vm::setOpenPs)
+            Text("Open PowerShell first (Win+R → powershell)")
+        }
 
-            HorizontalDivider()
+        Column {
+            Text("Typing speed: ${gap} ms between keys", style = MaterialTheme.typography.bodyMedium)
+            Slider(value = gap.toFloat(), onValueChange = { vm.setGap(it.toInt()) }, valueRange = 2f..40f, steps = 37)
+            Text("Raise it if characters go missing (remote desktop, slow PCs).", style = MaterialTheme.typography.bodySmall)
+        }
+    }
 
-            // ---------- send ----------
+    // Always visible at the bottom, so Send / STOP never needs scrolling.
+    val sendBar: @Composable () -> Unit = {
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Text("${plan.keyCount} keys  •  about ${fmtTime(plan.seconds)}", style = MaterialTheme.typography.bodyMedium)
             if (plan.missing.isNotEmpty()) {
                 Text(
@@ -266,9 +270,82 @@ fun MainScreen(vm: MainViewModel) {
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
+
+    Scaffold(
+        topBar = { TopAppBar(title = { Text("KB Bridge") }) }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .imePadding()
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+        ) {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                if (maxWidth >= 840.dp) {
+                    // Tablet / landscape: text on the left, options on the right, no page scroll.
+                    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Column(
+                            Modifier.weight(1.4f).fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            connectionCard()
+                            textBox(Modifier.weight(1f))
+                            pasteClear()
+                        }
+                        Column(
+                            Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            options()
+                        }
+                    }
+                } else {
+                    // Phone: one column; only this part scrolls, Send stays pinned below.
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        connectionCard()
+                        textBox(Modifier.heightIn(min = 180.dp, max = 360.dp))
+                        pasteClear()
+                        options()
+                        Spacer(Modifier.height(4.dp))
+                    }
+                }
+            }
+            HorizontalDivider()
+            sendBar()
+        }
+    }
+
+    if (showForget) AlertDialog(
+        onDismissRequest = { showForget = false },
+        title = { Text("Forget pairing?") },
+        text = {
+            Text("Removes this tablet's pairing with the KB Bridge. Use it when the connection keeps " +
+                "dropping after the ESP was reflashed. Afterwards tap Find device and enter the passkey again.")
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                showForget = false
+                vm.stop()
+                withBle {
+                    val n = vm.forgetPairing()
+                    val msg = when {
+                        n > 0 -> "Pairing removed. Tap Find device and enter the passkey."
+                        n == 0 -> "No KB Bridge pairing found on this device."
+                        else -> "Android refused. Tap KB-Bridge in the list, then Forget / Unpair."
+                    }
+                    Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                    if (n < 0) ctx.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                }
+            }) { Text("Forget") }
+        },
+        dismissButton = { TextButton(onClick = { showForget = false }) { Text("Cancel") } },
+    )
 
     if (showPicker) DevicePicker(vm, onPick = { addr -> showPicker = false; withBle { vm.connect(addr) } }, onDismiss = {
         vm.ble.stopScan(); showPicker = false

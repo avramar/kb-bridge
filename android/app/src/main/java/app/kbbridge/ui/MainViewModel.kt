@@ -57,6 +57,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ble.connect(address)
     }
 
+    /** See [BleTransport.forgetPairing]. */
+    fun forgetPairing(): Int = ble.forgetPairing(lastAddress.value)
+
     /** Everything that will be typed, as key units, plus a time estimate. */
     fun plan(): Plan {
         val l = layout()

@@ -207,7 +207,7 @@ static void setupBle() {
       RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
   rx->setCallbacks(new RxCallbacks());
   txChar = svc->createCharacteristic(TX_UUID, NIMBLE_PROPERTY::NOTIFY);
-  svc->start();
+  // NimBLE 2.x starts services together with the server (on advertising start)
 
   // 128-bit UUID in the advertisement, name in the scan response (keeps both under 31 bytes)
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -275,7 +275,7 @@ static void typingStep(uint32_t now) {
       } else {
         releaseAll();
       }
-      typed++;
+      typed = typed + 1;
       tstate = T_GAP;
       tUntil = now + gapMs;
       break;
@@ -284,7 +284,7 @@ static void typingStep(uint32_t now) {
       if ((int32_t)(now - tUntil) >= 0) tstate = T_IDLE;
       break;
     case T_DELAY:
-      if ((int32_t)(now - tUntil) >= 0) { typed++; tstate = T_IDLE; }
+      if ((int32_t)(now - tUntil) >= 0) { typed = typed + 1; tstate = T_IDLE; }
       break;
   }
 }

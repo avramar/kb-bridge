@@ -49,7 +49,16 @@ down). Once joined, the same page is also at `http://kb-bridge.local` on that ne
 1. Plug the ESP's **native USB** port into the target PC (it becomes a keyboard).
 2. Open the app → **Find device** → pick `KB-Bridge` → enter the passkey once.
 3. Pick the **PC keyboard layout** (FR / IT / US / UK), paste the script, **Send to PC**.
-4. **STOP** in the app, or holding **BOOT** on the ESP, aborts typing instantly.
+4. **STOP** in the app or holding **BOOT** on the ESP cancels typing and discards queued keystrokes.
+   Scanner STOP also clears pending barcodes. Tap **Resume** or **SCAN** to start taking new scans.
+
+Use **Test output** with a text editor focused on the PC to check the Bluetooth-to-USB path with a plain-text sample. It uses the selected keyboard layout and the Safe speed preset.
+
+The Android connection panel shows the scan countdown and the pairing or connection step. **Disconnect** is available even when native USB is unplugged. **Auto reconnect** uses the last successful pairing when the app opens and retries after a Bluetooth interruption. A manual disconnect stops retries for the current session.
+
+**ESP portal** checks the ESP's `kb-bridge.local` name or a local IPv4 address and displays the verified IP. Connect to the ESP hotspot before opening its settings.
+
+**Library** stores scripts, barcodes, and transfer history locally. Open **Import / export** to exchange a JSON backup with KB Bridge Desktop or import and export barcode CSV with `title,value,category,format` columns. Barcodes can be previewed and exported as PNG in Code 128, Code 39, and QR formats. Use **Load in Transfer** to review the saved content before sending.
 
 | Mode | What it types | Use for |
 |---|---|---|
@@ -80,6 +89,6 @@ Alt+numpad codes (needs NumLock on): `~` and `` ` `` on Italian.
 
 - [x] v0.1: BLE, USB keyboard, FR/IT/US/UK, packed and raw modes, STOP
 - [ ] Wi-Fi (hotspot + home network) with a browser page for sending from a laptop
-- [ ] Script library
-- [ ] Barcode screen (Code 39) with camera scanning
+- [x] Script library
+- [x] Barcode library and camera scanning
 - [ ] RS232 output for older edgers (MAX3232)

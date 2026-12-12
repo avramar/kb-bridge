@@ -73,6 +73,7 @@ data class DeviceStatus(
     val capacity: Int,
     val typed: Long,
     val receivedAt: Long = System.currentTimeMillis(),
+    val notificationId: Long = 0,
 ) {
     val usbConnected get() = flags and 1 != 0
     val typing get() = flags and 2 != 0

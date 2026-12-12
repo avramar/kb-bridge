@@ -14,6 +14,7 @@ interface Transport {
     val state: StateFlow<LinkState>
     val status: StateFlow<DeviceStatus?>
     val error: StateFlow<String?>
+    val connectionId: Long
 
     /** Largest frame that fits in one write. */
     val maxFrame: Int

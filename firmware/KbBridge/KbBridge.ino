@@ -20,11 +20,14 @@
 */
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <atomic>
+#include <mutex>
 #include "USB.h"
 #include "USBHIDKeyboard.h"
 #include "config.h"
 #include "WifiPortal.h"
 #include "Settings.h"
+#include "TypingSession.h"
 
 #if ARDUINO_USB_MODE
 #error "Set Tools > USB Mode to 'USB-OTG (TinyUSB)'"
@@ -50,62 +53,63 @@ struct Ev { uint8_t type; uint8_t mod; uint8_t key; uint8_t pad; uint16_t ms; };
 
 static QueueHandle_t q;
 static USBHIDKeyboard Keyboard;
+static USBHID Hid;
+static std::mutex typingMutex;
+static TypingSession session;
 
-static volatile bool usbOn = false;
-static volatile bool bleConnected = false;
-static volatile bool bleEncrypted = false;
-static volatile bool abortReq = false;
-static volatile bool pingReq = false;
-static volatile bool aborted = false;
-static volatile bool overflow = false;
-static volatile uint8_t holdMs = KB_HOLD_MS;
-static volatile uint8_t gapMs = KB_GAP_MS;
-static volatile uint32_t typed = 0;
+static bool bleEncrypted = false;
+static std::atomic<bool> pingReq{false};
+static std::atomic<uint8_t> holdMs{KB_HOLD_MS};
+static std::atomic<uint8_t> gapMs{KB_GAP_MS};
+static uint32_t typed = 0;
 
-static volatile bool busy = false;       // typing task is working on an event
-static volatile bool rollover = false;   // fast mode: next key replaces the previous one directly
+static bool busy = false;                // typing task is working on an event
+static std::atomic<bool> rollover{false}; // fast mode: next key replaces the previous one directly
 static uint8_t curMod = 0;               // what the host currently sees as held (typing task only)
 static uint8_t curKey = 0;
+static bool releaseNeeded = true;
 
 static NimBLECharacteristic* txChar = nullptr;
 
 // ---------------- USB ----------------
-static void sendKeys(uint8_t mod, uint8_t key) {
-  KeyReport r = {};
-  r.modifiers = mod;
-  r.keys[0] = key;
-  Keyboard.sendReport(&r);
+static bool sendKeys(uint8_t mod, uint8_t key) {
+  hid_keyboard_report_t r = {};
+  r.modifier = mod;
+  r.keycode[0] = key;
+  return Hid.SendReport(HID_REPORT_ID_KEYBOARD, &r, sizeof(r));
 }
 
-static void releaseAll() { sendKeys(0, 0); curMod = 0; curKey = 0; }
+static bool releaseAll() {
+  releaseNeeded = !sendKeys(0, 0);
+  curMod = curKey = 0;
+  return !releaseNeeded;
+}
 
 static void usbEvent(void*, esp_event_base_t base, int32_t id, void*) {
   if (base != ARDUINO_USB_EVENTS) return;
+  std::lock_guard<std::mutex> lock(typingMutex);
   switch (id) {
     case ARDUINO_USB_STARTED_EVENT:
-    case ARDUINO_USB_RESUME_EVENT:  usbOn = true;  break;
+    case ARDUINO_USB_RESUME_EVENT:  session.setUsbOnline(true); break;
     case ARDUINO_USB_STOPPED_EVENT:
-    case ARDUINO_USB_SUSPEND_EVENT: usbOn = false; break;
+    case ARDUINO_USB_SUSPEND_EVENT: session.setUsbOnline(false); break;
   }
 }
 
 // ---------------- BLE ----------------
-static void rejectAll(const char* why) {
-  Serial.printf("[q] %s -> dropping queue\n", why);
-  abortReq = true;
-}
-
 class RxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& ci) override {
     NimBLEAttValue v = c->getValue();
     const uint8_t* d = v.data();
     size_t n = v.length();
     if (n == 0) return;
+    std::lock_guard<std::mutex> lock(typingMutex);
+    if (!session.owns(ci.getConnHandle())) return;
     switch (d[0]) {
       case F_KEYS: {
-        if (aborted || overflow) return;          // stale data from a cancelled job
+        if (!session.acceptsInput()) return;
         size_t pairs = (n - 1) / 2;
-        if (uxQueueSpacesAvailable(q) < pairs) { overflow = true; rejectAll("overflow"); return; }
+        if (uxQueueSpacesAvailable(q) < pairs) { session.overflow(); return; }
         for (size_t i = 0; i < pairs; i++) {
           Ev e = { EV_KEY, d[1 + 2 * i], d[2 + 2 * i], 0, 0 };
           xQueueSend(q, &e, 0);
@@ -113,8 +117,8 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
         break;
       }
       case F_DELAY: {
-        if (aborted || overflow || n < 3) return;
-        if (uxQueueSpacesAvailable(q) < 1) { overflow = true; rejectAll("overflow"); return; }
+        if (!session.acceptsInput() || n < 3) return;
+        if (uxQueueSpacesAvailable(q) < 1) { session.overflow(); return; }
         Ev e = { EV_DELAY, 0, 0, 0, (uint16_t)(d[1] | (d[2] << 8)) };
         xQueueSend(q, &e, 0);
         break;
@@ -124,20 +128,17 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
           holdMs = constrain(d[1], 1, 100);
           gapMs = constrain(d[2], 0, 200);
           rollover = n >= 4 && (d[3] & 0x01);       // optional flags byte (older apps omit it)
-          Serial.printf("[cfg] hold=%u gap=%u rollover=%d\n", holdMs, gapMs, rollover);
         }
         pingReq = true;
         break;
       case F_ABORT:
-        aborted = true;
-        abortReq = true;
+        session.stop();
         break;
       case F_PING:
         pingReq = true;
         break;
       case F_CLEAR:
-        aborted = false;
-        overflow = false;
+        session.clear();
         pingReq = true;
         break;
     }
@@ -146,22 +147,26 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& ci) override {
-    if (s->getConnectedCount() > 1) {              // one sender at a time
+    bool accepted;
+    {
+      std::lock_guard<std::mutex> lock(typingMutex);
+      accepted = session.connect(ci.getConnHandle());
+      if (accepted) bleEncrypted = false;
+    }
+    if (!accepted) {
       Serial.println("[ble] second client refused");
       s->disconnect(ci.getConnHandle());
       return;
     }
-    bleConnected = true;
-    bleEncrypted = false;
     Serial.printf("[ble] connected %s\n", ci.getAddress().toString().c_str());
     // 15-30 ms interval, 6 s supervision timeout: Wi-Fi shares the radio, so tolerate
     // short gaps (scans, reconnects) instead of dropping the link
     s->updateConnParams(ci.getConnHandle(), 12, 24, 0, 600);
   }
-  void onDisconnect(NimBLEServer* s, NimBLEConnInfo& ci, int reason) override {
-    if (s->getConnectedCount() == 0) {
-      bleConnected = false;
-      bleEncrypted = false;
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo& ci, int reason) override {
+    {
+      std::lock_guard<std::mutex> lock(typingMutex);
+      if (session.disconnect(ci.getConnHandle())) bleEncrypted = false;
     }
     Serial.printf("[ble] disconnected (reason %d)\n", reason);
     NimBLEDevice::startAdvertising();
@@ -171,29 +176,40 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     return kbSettings.passkey;
   }
   void onAuthenticationComplete(NimBLEConnInfo& ci) override {
-    bleEncrypted = ci.isEncrypted() && ci.isAuthenticated();
+    {
+      std::lock_guard<std::mutex> lock(typingMutex);
+      if (!session.owns(ci.getConnHandle())) return;
+      bleEncrypted = ci.isEncrypted() && ci.isAuthenticated();
+    }
     Serial.printf("[ble] auth complete, encrypted=%d bonded=%d\n", ci.isEncrypted(), ci.isBonded());
     pingReq = true;
   }
 };
 
-static uint8_t flags() {
+static uint8_t flagsLocked() {
   uint8_t f = 0;
-  if (usbOn) f |= FL_USB;
-  if (busy || uxQueueMessagesWaiting(q) > 0) f |= FL_TYPING;
-  if (aborted) f |= FL_ABORTED;
-  if (overflow) f |= FL_OVERFLOW;
+  if (session.usbOnline()) f |= FL_USB;
+  if (session.abortPending() || busy || uxQueueMessagesWaiting(q) > 0) f |= FL_TYPING;
+  if (session.aborted()) f |= FL_ABORTED;
+  if (session.overflowed()) f |= FL_OVERFLOW;
   if (bleEncrypted) f |= FL_ENCRYPTED;
   return f;
 }
 
 static void sendStatus() {
-  if (!txChar || !bleConnected) return;
-  uint16_t freeSlots = uxQueueSpacesAvailable(q);
+  uint16_t freeSlots;
+  uint32_t t;
+  uint8_t f;
+  {
+    std::lock_guard<std::mutex> lock(typingMutex);
+    if (!txChar || !session.connected()) return;
+    freeSlots = uxQueueSpacesAvailable(q);
+    t = typed;
+    f = flagsLocked();
+  }
   uint16_t cap = KB_QUEUE_LEN;
-  uint32_t t = typed;
   uint8_t b[11] = {
-    F_STATUS, PROTO_VERSION, flags(),
+    F_STATUS, PROTO_VERSION, f,
     (uint8_t)freeSlots, (uint8_t)(freeSlots >> 8),
     (uint8_t)cap, (uint8_t)(cap >> 8),
     (uint8_t)t, (uint8_t)(t >> 8), (uint8_t)(t >> 16), (uint8_t)(t >> 24)
@@ -249,12 +265,19 @@ static void led(uint8_t r, uint8_t g, uint8_t b) {
 //   blue, blue, green, green controller and PC both connected
 //   faint white pulse        nothing connected
 static void updateLed(uint32_t now) {
-  const bool controller = bleConnected || wifiPortalClientCount() > 0;
-  const bool pc = usbOn;
+  bool connected;
+  uint8_t f;
+  {
+    std::lock_guard<std::mutex> lock(typingMutex);
+    connected = session.connected();
+    f = flagsLocked();
+  }
+  const bool controller = connected || wifiPortalClientCount() > 0;
+  const bool pc = f & FL_USB;
   const bool on = (now % 500) < 300;                 // 300 ms on, 200 ms off per flash
 
-  if (aborted || overflow)          led(40, 0, 0);
-  else if (pc && (flags() & FL_TYPING)) led((now % 120) < 60 ? 35 : 0, 0, (now % 120) < 60 ? 35 : 0);
+  if (f & (FL_ABORTED | FL_OVERFLOW)) led(40, 0, 0);
+  else if (pc && (f & FL_TYPING))    led((now % 120) < 60 ? 35 : 0, 0, (now % 120) < 60 ? 35 : 0);
   else if (controller && pc) {
     const bool blue = ((now / 500) % 4) < 2;         // B B G G
     if (!on)       led(0, 0, 0);
@@ -271,14 +294,23 @@ static void updateLed(uint32_t now) {
 
 // ---------------- typing engine ----------------
 // Runs in its own task so the web server, LED and BLE never slow typing down.
-// Every HID report blocks until the host has polled it (1 ms interval), so reports
-// can never be lost on the USB side; holdMs/gapMs only add time on top of that.
+static bool canType() {
+  std::lock_guard<std::mutex> lock(typingMutex);
+  return session.canType();
+}
+
+static bool keyReport(uint8_t mod, uint8_t key) {
+  if (!canType() || !sendKeys(mod, key)) return false;
+  curMod = mod;
+  curKey = key;
+  return true;
+}
 
 // Wait ms milliseconds; returns false if an abort came in meanwhile.
 static bool waitMs(uint32_t ms) {
   int64_t until = esp_timer_get_time() + (int64_t)ms * 1000;
   for (;;) {
-    if (abortReq) return false;
+    if (!canType()) return false;
     int64_t left = until - esp_timer_get_time();
     if (left <= 0) return true;
     if (left >= 2000) vTaskDelay(1);
@@ -286,77 +318,65 @@ static bool waitMs(uint32_t ms) {
   }
 }
 
-static void doAbort() {
-  xQueueReset(q);
-  releaseAll();
+static void doAbort(bool usbOnline) {
+  if (usbOnline) releaseAll();
+  else releaseNeeded = true;
+  std::lock_guard<std::mutex> lock(typingMutex);
+  session.finishAbort([] { xQueueReset(q); });
   busy = false;
-  abortReq = false;
   Serial.println("[q] aborted, queue cleared");
   pingReq = true;
 }
 
 // Classic mode: press, hold, release, gap. The modifier stays down when the next key
 // uses the same one (Alt + numpad codes).
-static void typeClassic(const Ev& e) {
-  sendKeys(e.mod, e.key);
-  curMod = e.mod;
-  curKey = e.key;
-  if (!waitMs(holdMs)) return;
+static bool typeClassic(const Ev& e) {
+  if (!keyReport(e.mod, e.key) || !waitMs(holdMs)) return false;
   Ev next;
-  if (curMod && xQueuePeek(q, &next, 0) == pdTRUE && next.type == EV_KEY && next.mod == curMod) {
-    sendKeys(curMod, 0);
-    curKey = 0;
-  } else {
-    releaseAll();
-  }
-  waitMs(gapMs);
+  bool keepMod = curMod && xQueuePeek(q, &next, 0) == pdTRUE && next.type == EV_KEY && next.mod == curMod;
+  return keyReport(keepMod ? curMod : 0, 0) && waitMs(gapMs);
 }
 
 // Rollover mode: a different key replaces the held one in a single report (the host sees
 // "old up, new down"), so most characters cost one report instead of two.
 // A release is still sent for a repeated key and before a modifier change, and all keys are
 // released as soon as nothing follows (so nothing is ever held long enough to auto-repeat).
-static void typeRollover(const Ev& e) {
+static bool typeRollover(const Ev& e) {
   if (curKey && (e.key == curKey || e.mod != curMod)) {
-    sendKeys(e.mod == curMod ? curMod : 0, 0);    // release the key (and old modifier if it changes)
-    curKey = 0;
-    if (e.mod != curMod) curMod = 0;
-    if (!waitMs(gapMs)) return;
+    if (!keyReport(e.mod == curMod ? curMod : 0, 0) || !waitMs(gapMs)) return false;
   }
-  if (e.mod != curMod) {                          // new modifier on its own first
-    sendKeys(e.mod, 0);
-    curMod = e.mod;
-  }
-  sendKeys(e.mod, e.key);
-  curKey = e.key;
-  if (!waitMs(holdMs)) return;
+  if (e.mod != curMod && !keyReport(e.mod, 0)) return false;
+  if (!keyReport(e.mod, e.key) || !waitMs(holdMs)) return false;
   Ev next;
-  if (xQueuePeek(q, &next, 0) != pdTRUE || next.type != EV_KEY) releaseAll();
-  else if (gapMs) waitMs(gapMs);
+  if (xQueuePeek(q, &next, 0) != pdTRUE || next.type != EV_KEY) return keyReport(0, 0);
+  return !gapMs || waitMs(gapMs);
 }
 
 static void typingTask(void*) {
   for (;;) {
-    if (abortReq) { doAbort(); continue; }
-    if (!usbOn) {                                 // keep the queue until the PC is there
-      if (curKey || curMod) { curKey = curMod = 0; }
-      vTaskDelay(pdMS_TO_TICKS(5));
-      continue;
-    }
+    bool abort, online, received = false;
     Ev e;
-    if (xQueueReceive(q, &e, pdMS_TO_TICKS(5)) != pdTRUE) {
-      if (curKey || curMod) releaseAll();
-      busy = false;
+    {
+      std::lock_guard<std::mutex> lock(typingMutex);
+      abort = session.abortPending();
+      online = session.usbOnline();
+      if (session.canType() && !releaseNeeded) received = xQueueReceive(q, &e, 0) == pdTRUE;
+      if (received) busy = true;
+    }
+    if (abort) { doAbort(online); continue; }
+    if (!received) {
+      if (!online) releaseNeeded = true;
+      else if ((releaseNeeded || curKey || curMod) && Hid.ready()) releaseAll();
+      vTaskDelay(1);
       continue;
     }
-    busy = true;
-    if (e.type == EV_KEY) {
-      if (rollover) typeRollover(e); else typeClassic(e);
-    } else {
-      releaseAll();
-      waitMs(e.ms);
-    }
-    if (!abortReq) typed = typed + 1;
+    bool finished = e.type == EV_KEY
+        ? (rollover ? typeRollover(e) : typeClassic(e))
+        : (keyReport(0, 0) && waitMs(e.ms));
+    std::lock_guard<std::mutex> lock(typingMutex);
+    if (finished && session.canType()) typed++;
+    else session.stop();
+    busy = false;
   }
 }
 
@@ -364,19 +384,17 @@ static void checkBootButton() {
   static uint32_t downSince = 0;
   if (digitalRead(KB_BOOT_PIN) == LOW) {
     if (!downSince) downSince = millis();
-    if (millis() - downSince > 300 && (flags() & FL_TYPING) && !aborted) {
-      Serial.println("[btn] BOOT held -> abort");
-      aborted = true;
-      abortReq = true;
-    }
+    std::lock_guard<std::mutex> lock(typingMutex);
+    if (millis() - downSince > 300 && (flagsLocked() & FL_TYPING) && !session.aborted()) session.stop();
   } else {
     downSince = 0;
   }
 }
 
 static KbDeviceStatus deviceStatus() {
-  uint8_t f = flags();
-  return { bleConnected, (f & FL_USB) != 0, (f & FL_TYPING) != 0 };
+  std::lock_guard<std::mutex> lock(typingMutex);
+  uint8_t f = flagsLocked();
+  return { session.connected(), (f & FL_USB) != 0, (f & FL_TYPING) != 0 };
 }
 
 // ---------------- setup / loop ----------------
@@ -412,14 +430,17 @@ void loop() {
     kbTypingDefaultsChanged = false;
     holdMs = kbSettings.holdMs;
     gapMs = kbSettings.gapMs;
-    Serial.printf("[cfg] defaults hold=%u gap=%u\n", holdMs, gapMs);
+    Serial.printf("[cfg] defaults hold=%u gap=%u\n", (unsigned)holdMs.load(), (unsigned)gapMs.load());
   }
   checkBootButton();
 
-  uint8_t f = flags();
+  uint8_t f;
+  {
+    std::lock_guard<std::mutex> lock(typingMutex);
+    f = flagsLocked();
+  }
   bool periodic = (f & FL_TYPING) && now - lastStatus > 150;
-  if (pingReq || f != lastFlags || periodic) {
-    pingReq = false;
+  if (pingReq.exchange(false) || f != lastFlags || periodic) {
     lastFlags = f;
     lastStatus = now;
     sendStatus();

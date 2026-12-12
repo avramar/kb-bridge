@@ -4,6 +4,7 @@ import app.kbbridge.protocol.DeviceStatus
 import app.kbbridge.protocol.Event
 import app.kbbridge.protocol.Proto
 import app.kbbridge.transport.Transport
+import app.kbbridge.transport.LinkState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
 /** A job is a list of units; a unit is never split across two writes. */
@@ -42,12 +44,29 @@ class Sender(private val link: Transport) {
 
     suspend fun run(units: List<KeyUnit>, holdMs: Int, gapMs: Int, rollover: Boolean = false) {
         val total = units.sumOf { it.size }
+        val connection = link.connectionId
         _progress.value = Progress(total, 0, 0, Progress.Phase.Starting)
+        fun checkConnection() {
+            if (!connected(connection)) throw IOException("Connection lost")
+        }
+        suspend fun send(frame: ByteArray) {
+            checkConnection()
+            link.send(frame)
+        }
         try {
-            link.send(Proto.clearFlags())
-            link.send(Proto.config(holdMs, gapMs, rollover))
-            val first = freshStatus()
+            // A reconnect may finish before the ESP has finished canceling the old job.
+            val first = withTimeoutOrNull(3000) {
+                var status = freshStatus(::send)
+                while (status.aborted || status.overflow) {
+                    if (!status.typing) send(Proto.clearFlags())
+                    delay(40)
+                    status = freshStatus(::send)
+                }
+                status
+            } ?: throw IOException("No ready status from the ESP")
+            checkConnection()
             if (first.typing) throw IOException("The ESP is still typing a previous job")
+            send(Proto.config(holdMs, gapMs, rollover))
             val startTyped = first.typed
             val capacity = first.capacity
             var sent = 0
@@ -58,6 +77,7 @@ class Sender(private val link: Transport) {
                 val n = frame.second
                 // wait for room
                 while (true) {
+                    checkConnection()
                     val s = link.status.value
                     checkFlags(s)
                     val typed = typedNow(s)
@@ -65,30 +85,34 @@ class Sender(private val link: Transport) {
                     report(total, sent, typed, s)
                     if (freeLowerBound >= n) break
                     delay(40)
-                    if (s == null || System.currentTimeMillis() - s.receivedAt > 1000) link.send(Proto.ping())
+                    if (s == null || System.currentTimeMillis() - s.receivedAt > 1000) send(Proto.ping())
                 }
-                link.send(frame.first)
+                send(frame.first)
                 sent += n
                 report(total, sent, typedNow(link.status.value), link.status.value)
             }
 
             // wait until everything has been typed
             while (true) {
+                checkConnection()
                 val s = link.status.value
                 checkFlags(s)
                 val typed = typedNow(s)
                 report(total, sent, typed, s)
                 if (typed >= total && s != null && !s.typing) break
                 delay(100)
-                if (s == null || System.currentTimeMillis() - s.receivedAt > 1000) link.send(Proto.ping())
+                if (s == null || System.currentTimeMillis() - s.receivedAt > 1000) send(Proto.ping())
             }
             _progress.value = Progress(total, sent, total, Progress.Phase.Done)
         } catch (e: CancellationException) {
-            withContext(NonCancellable) { runCatching { link.send(Proto.abort()) } }
-            _progress.value = _progress.value?.copy(phase = Progress.Phase.Stopped, message = "Stopped")
+            val stopped = abort(connection)
+            _progress.value = _progress.value?.copy(
+                phase = if (stopped) Progress.Phase.Stopped else Progress.Phase.Failed,
+                message = if (stopped) "Stopped" else "Stop could not be confirmed",
+            )
             throw e
         } catch (e: Exception) {
-            withContext(NonCancellable) { runCatching { link.send(Proto.abort()) } }
+            abort(connection)
             _progress.value = (_progress.value ?: Progress(total, 0, 0, Progress.Phase.Failed))
                 .copy(phase = Progress.Phase.Failed, message = e.message ?: e.toString())
         }
@@ -104,13 +128,32 @@ class Sender(private val link: Transport) {
     private fun checkFlags(s: DeviceStatus?) {
         if (s == null) return
         if (s.overflow) throw IOException("ESP buffer overflow, job cancelled")
-        if (s.aborted) throw IOException("Stopped on the ESP (BOOT button)")
+        if (s.aborted) throw IOException("Typing stopped on the ESP")
     }
 
-    private suspend fun freshStatus(): DeviceStatus {
-        val before = System.currentTimeMillis()
-        link.send(Proto.ping())
-        return withTimeout(3000) { link.status.first { it != null && it.receivedAt >= before && !it.aborted && !it.overflow }!! }
+    private fun connected(connection: Long) =
+        link.connectionId == connection && link.state.value == LinkState.Connected
+
+    private suspend fun abort(connection: Long): Boolean = withContext(NonCancellable) {
+        if (!connected(connection)) return@withContext false
+        val stopped = runCatching {
+            val previous = link.status.value
+            link.send(Proto.abort())
+            withTimeout(2000) {
+                link.status.first {
+                    !connected(connection) || (it != null && it !== previous && it.aborted && !it.typing)
+                }
+            }
+            connected(connection)
+        }.getOrDefault(false)
+        if (!stopped && connected(connection)) link.disconnect()
+        stopped
+    }
+
+    private suspend fun freshStatus(send: suspend (ByteArray) -> Unit): DeviceStatus {
+        val previous = link.status.value
+        send(Proto.ping())
+        return link.status.first { it != null && it !== previous }!!
     }
 
     companion object {

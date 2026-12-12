@@ -19,7 +19,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,12 +64,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -77,6 +80,7 @@ import app.kbbridge.scan.AfterCode
 import app.kbbridge.scan.ScanConfig
 import app.kbbridge.scan.ScanFormat
 import app.kbbridge.scan.Trigger
+import app.kbbridge.transport.LinkState
 import kotlinx.coroutines.delay
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -89,11 +93,19 @@ import java.util.concurrent.Executors
  * on the PC through the KB Bridge, followed by Enter / Tab / nothing.
  */
 @Composable
-fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, modifier: Modifier = Modifier) {
+fun ScannerScreen(
+    vm: MainViewModel,
+    connectionCard: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    onSaveCode: (String, ScanFormat?) -> Unit,
+) {
     val cfg by vm.scanConfig.collectAsStateWithLifecycle()
     val log by vm.scanLog.collectAsStateWithLifecycle()
     val sending by vm.sending.collectAsStateWithLifecycle()
-    var paused by rememberSaveable { mutableStateOf(false) }
+    val paused by vm.scanPaused.collectAsStateWithLifecycle()
+    val link by vm.ble.state.collectAsStateWithLifecycle()
+    val connected = link == LinkState.Connected
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var torch by rememberSaveable { mutableStateOf(false) }
     var hasFlash by remember { mutableStateOf(false) }
     var armedUntil by remember { mutableLongStateOf(0L) }     // Button mode: accept a code until then
@@ -118,7 +130,7 @@ fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, mod
 
     val onCode: (Barcode) -> Unit = { b ->
         val raw = b.rawValue
-        val wanted = if (buttonMode) armedUntil > System.currentTimeMillis() else !paused
+        val wanted = !paused && (!buttonMode || armedUntil > System.currentTimeMillis())
         if (raw != null && wanted && vm.onScanned(raw, ScanFormat.fromMlkit(b.format))) {
             if (buttonMode) armedUntil = 0
             if (cfg.beep) tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
@@ -129,27 +141,24 @@ fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, mod
     }
 
     val camera: @Composable (Modifier) -> Unit = { m ->
-        Box(m.clip(RoundedCornerShape(12.dp)).background(Color.Black)) {
+        Box(m.clip(MaterialTheme.shapes.large).background(Color(0xFF171320))) {
             if (cfg.formats.isEmpty()) {
                 Text("Pick at least one barcode type below.", color = Color.White, modifier = Modifier.align(Alignment.Center))
             } else {
-                val active = if (buttonMode) armed else !paused
+                val active = connected && !paused && (!buttonMode || armed)
                 CameraPreview(cfg.formats, active, torch, focusTick, onCode, { hasFlash = it }, Modifier.fillMaxSize())
-                // aiming frame
-                Box(
-                    Modifier.align(Alignment.Center).fillMaxWidth(0.75f).height(110.dp)
-                        .border(if (active) 3.dp else 2.dp, if (active) Color(0xFF5FC9C9) else Color.Gray, RoundedCornerShape(8.dp))
-                )
+                ScanReticle(active, Modifier.align(Alignment.Center).fillMaxWidth(0.74f).height(106.dp))
                 val hint = when {
+                    !connected -> "Connect a bridge to scan"
                     buttonMode && armed -> "Aim at the code…"
-                    buttonMode -> "Press SCAN or a volume key"
+                    buttonMode -> "Tap Scan barcode or press a volume key"
                     paused -> "Paused"
                     else -> null
                 }
                 hint?.let {
-                    Text(it, color = Color.White, fontSize = 18.sp,
+                    Text(it, color = Color.White, style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
-                            .background(Color(0x88000000), RoundedCornerShape(6.dp)).padding(horizontal = 10.dp, vertical = 4.dp))
+                            .background(Color(0xE0201731), RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 7.dp))
                 }
             }
         }
@@ -158,47 +167,72 @@ fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, mod
     val controls: @Composable () -> Unit = {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (buttonMode) {
-                Button(onClick = ::trigger, modifier = Modifier.weight(1f).height(64.dp)) {
-                    Text(if (armed) "Scanning…" else "SCAN", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Button(onClick = ::trigger, enabled = connected, shape = MaterialTheme.shapes.medium, modifier = Modifier.weight(1f).height(50.dp)) {
+                    Text(if (armed) "Scanning…" else "Scan barcode", fontWeight = FontWeight.SemiBold)
                 }
             } else {
-                Button(onClick = { paused = !paused }) { Text(if (paused) "Resume" else "Pause") }
+                Button(
+                    onClick = { if (paused) vm.armScan() else vm.pauseScanning() },
+                    enabled = connected,
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (paused) "Resume" else "Pause") }
             }
             if (hasFlash) OutlinedButton(onClick = { torch = !torch }) { Text(if (torch) "Light off" else "Light on") }
-            if (sending) Button(
-                onClick = vm::stop,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+            Button(
+                onClick = { armedUntil = 0; vm.stop() },
+                enabled = sending,
+                shape = MaterialTheme.shapes.medium,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
             ) { Text("STOP", fontWeight = FontWeight.Bold) }
         }
     }
 
     val history: @Composable () -> Unit = {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Scanned", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text("Scan history", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                log.firstOrNull()?.let { entry ->
+                    TextButton(onClick = { onSaveCode(entry.value, entry.format) }) { Text("Save latest") }
+                }
                 if (log.isNotEmpty()) TextButton(onClick = vm::clearScanLog) { Text("Clear") }
             }
-            if (log.isEmpty()) Text("Nothing yet. Point the camera at a barcode.", style = MaterialTheme.typography.bodySmall)
+            if (log.isEmpty()) OutlinedCard(Modifier.fillMaxWidth()) {
+                Text("No scans yet", Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
+            }
             log.take(12).forEach { e ->
-                val (mark, color) = when (e.state) {
-                    ScanEntry.State.Queued -> "…" to Color.Gray
-                    ScanEntry.State.Typing -> "⌨" to Color(0xFFE0A000)
-                    ScanEntry.State.Typed -> "✓" to Color(0xFF2E9E44)
-                    ScanEntry.State.Failed -> "✗" to MaterialTheme.colorScheme.error
-                }
-                Row(verticalAlignment = Alignment.Top) {
-                    Text(mark, color = color, modifier = Modifier.width(22.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(e.value, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(e.value, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val detail = listOfNotNull(e.format?.label, e.note)
+                            if (detail.isNotEmpty()) Text(detail.joinToString("  /  "), style = MaterialTheme.typography.bodySmall)
+                        }
                         Text(
-                            listOfNotNull(e.format?.label, e.note).joinToString("  •  "),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (e.state == ScanEntry.State.Failed) MaterialTheme.colorScheme.error else Color.Gray,
+                            e.state.name,
+                            color = when (e.state) {
+                                ScanEntry.State.Failed -> MaterialTheme.colorScheme.error
+                                ScanEntry.State.Typed, ScanEntry.State.Typing -> MaterialTheme.colorScheme.primary
+                                ScanEntry.State.Queued -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            style = MaterialTheme.typography.labelMedium,
                         )
                     }
                 }
             }
         }
+    }
+
+    val settings: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Scanner settings", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { showSettings = !showSettings }) {
+                Text(if (showSettings) "Hide" else "Show")
+            }
+        }
+        if (showSettings) ScanSettings(vm, cfg)
     }
 
     BoxWithConstraints(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -217,13 +251,13 @@ fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, mod
                     connectionCard()
                     history()
                     HorizontalDivider()
-                    ScanSettings(vm, cfg)
+                    settings()
                     Spacer(Modifier.height(12.dp))
                 }
             }
         } else {
             // portrait: camera on top, sized to the screen (bigger on tablets)
-            val camHeight = (maxHeight * 0.42f).coerceIn(220.dp, 520.dp)
+            val camHeight = (maxHeight * 0.42f).coerceIn(140.dp, 520.dp)
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 camera(Modifier.fillMaxWidth().height(camHeight))
                 controls()
@@ -234,11 +268,31 @@ fun ScannerScreen(vm: MainViewModel, connectionCard: @Composable () -> Unit, mod
                     connectionCard()
                     history()
                     HorizontalDivider()
-                    ScanSettings(vm, cfg)
+                    settings()
                     Spacer(Modifier.height(12.dp))
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ScanReticle(active: Boolean, modifier: Modifier) {
+    val stroke = if (active) Color(0xFFD8C5FF) else Color(0xFFA89ABF)
+    Canvas(modifier) {
+        val length = 20.dp.toPx().coerceAtMost(size.minDimension / 3)
+        val width = 2.dp.toPx()
+        val inset = width
+        val right = size.width - inset
+        val bottom = size.height - inset
+        for (x in listOf(inset, right)) {
+            for (y in listOf(inset, bottom)) {
+                val origin = Offset(x, y)
+                drawLine(stroke, origin, Offset(x + if (x == inset) length else -length, y), width, StrokeCap.Round)
+                drawLine(stroke, origin, Offset(x, y + if (y == inset) length else -length), width, StrokeCap.Round)
+            }
+        }
+        if (active) drawLine(stroke.copy(alpha = 0.6f), Offset(inset, center.y), Offset(right, center.y), 1.dp.toPx())
     }
 }
 
@@ -248,8 +302,6 @@ private fun ScanSettings(vm: MainViewModel, cfg: ScanConfig) {
     val speed by vm.speed.collectAsStateWithLifecycle()
     val layoutId by vm.layoutId.collectAsStateWithLifecycle()
     fun set(c: ScanConfig) = vm.setScanConfig(c)
-
-    Text("Scanner settings", style = MaterialTheme.typography.titleSmall)
 
     Text("Scan", style = MaterialTheme.typography.bodyMedium)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -267,8 +319,6 @@ private fun ScanSettings(vm: MainViewModel, cfg: ScanConfig) {
                 label = { Text(f.label) })
         }
     }
-    Text("Fewer types = faster and fewer misreads.", style = MaterialTheme.typography.bodySmall)
-
     CheckRow("Code 39 Full ASCII (+A → a, /A → ! …)", cfg.code39FullAscii) { set(cfg.copy(code39FullAscii = it)) }
 
     Text("After each code, press", style = MaterialTheme.typography.bodyMedium)

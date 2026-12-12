@@ -44,5 +44,13 @@ flags: bit0 USB host connected, bit1 typing, bit2 aborted, bit3 overflow, bit4 l
 The app must never send more events than `free`. If it does, the ESP drops the
 whole queue and sets `overflow` (it never types a partial script).
 
-`typed` counts finished events since boot; the app derives progress from it.
+`typed` counts finished events since boot. A USB report failure cancels the job.
+If the owning BLE connection drops, or USB goes offline after being connected,
+the ESP discards queued events and latches `aborted`. A new job can still wait for
+its first USB connection while BLE remains connected.
+
+During abort cleanup, STATUS keeps both `typing` and the stop flag set. Wait for
+`typing` to clear before sending CLEAR_FLAGS. If USB is unavailable during cleanup,
+the ESP sends an all-keys-up report when USB returns before typing any new events.
+
 STATUS is sent on PING, on every change of flags, and every ~150 ms while typing.
